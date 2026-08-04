@@ -1,4 +1,4 @@
-"""Read-only, immutable IBKR five-minute history collector for MES and MNQ."""
+"""Read-only, immutable IBKR five-minute futures history collector."""
 
 from __future__ import annotations
 
@@ -11,11 +11,18 @@ import uuid
 from collections import Counter
 from dataclasses import dataclass
 from datetime import date, datetime, time as wall_time, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Sequence
 from zoneinfo import ZoneInfo
 
-from .contracts import CONTRACTS
+from .contracts import get_contract
+from .instruments import (
+    DEFAULT_SYMBOLS,
+    HistoricalInstrument,
+    instrument_for,
+    normalize_symbols,
+)
 from .ibkr_api_inventory import (
     INFORMATIONAL_ERROR_CODES,
     sanitize_text,
@@ -24,8 +31,7 @@ from .ibkr_api_inventory import (
 from .ibkr_historical_smoke import bar_to_dict, validate_bar
 
 
-SYMBOLS = ("MES", "MNQ")
-QUARTER_MONTHS = {3, 6, 9, 12}
+SYMBOLS = DEFAULT_SYMBOLS
 NEW_YORK = ZoneInfo("America/New_York")
 MAX_CALENDAR_DAYS = 730
 HISTORICAL_REQUEST_DURATION = "1 W"
@@ -112,19 +118,20 @@ def contract_record(details: Any) -> dict[str, Any]:
 
 
 def eligible_contracts(records: list[dict[str, Any]], symbol: str) -> list[dict[str, Any]]:
-    expected_multiplier = str(CONTRACTS[symbol].dollars_per_point)
+    instrument = instrument_for(symbol)
     eligible: dict[date, dict[str, Any]] = {}
     for record in records:
         try:
             expiration = parse_expiration(record.get("expiration"))
-        except ValueError:
+            multiplier = Decimal(str(record.get("multiplier")))
+        except (ValueError, InvalidOperation):
             continue
         if (
-            record.get("symbol") != symbol
+            record.get("symbol") != instrument.ibkr_symbol
             or record.get("security_type") != "FUT"
             or record.get("currency") != "USD"
-            or expiration.month not in QUARTER_MONTHS
-            or str(record.get("multiplier")) != expected_multiplier
+            or expiration.month not in instrument.contract_months
+            or multiplier != instrument.data_multiplier
         ):
             continue
         if expiration in eligible:
@@ -170,6 +177,7 @@ def build_roll_schedule(
         schedule.append(
             {
                 "symbol": symbol,
+                "price_symbol": instrument_for(symbol).ibkr_symbol,
                 "local_symbol": record["local_symbol"],
                 "con_id": record["con_id"],
                 "expiration": expiration.isoformat(),
@@ -433,15 +441,22 @@ if EClient is not None:
                 if history_event:
                     history_event.set()
 
-        def discover(self, symbol: str, request_id: int, timeout: float) -> dict[str, Any]:
+        def discover(
+            self,
+            instrument: HistoricalInstrument,
+            request_id: int,
+            timeout: float,
+        ) -> dict[str, Any]:
             self.contract_events[request_id] = threading.Event()
             self.contract_records[request_id] = []
             error_index = len(self.errors)
             request = Contract()
-            request.symbol = symbol
+            request.symbol = instrument.ibkr_symbol
             request.secType = "FUT"
-            request.exchange = "CME"
+            request.exchange = instrument.exchange
             request.currency = "USD"
+            if instrument.trading_class:
+                request.tradingClass = instrument.trading_class
             request.includeExpired = True
             self.reqContractDetails(request_id, request)
             completed = self.contract_events[request_id].wait(timeout)
@@ -455,7 +470,11 @@ if EClient is not None:
                     }
                 )
             return {
-                "symbol": symbol,
+                "symbol": instrument.symbol,
+                "price_symbol": instrument.ibkr_symbol,
+                "exchange": instrument.exchange,
+                "data_multiplier": str(instrument.data_multiplier),
+                "price_proxy": instrument.uses_price_proxy,
                 "request_id": request_id,
                 "include_expired": True,
                 "completed": completed,
@@ -470,6 +489,7 @@ if EClient is not None:
         def request_chunk(
             self,
             contract_record_value: dict[str, Any],
+            instrument: HistoricalInstrument,
             chunk: DateChunk,
             request_id: int,
             timeout: float,
@@ -482,9 +502,11 @@ if EClient is not None:
             request.symbol = contract_record_value["symbol"]
             request.localSymbol = contract_record_value["local_symbol"]
             request.secType = "FUT"
-            request.exchange = "CME"
+            request.exchange = contract_record_value.get("exchange") or instrument.exchange
             request.currency = "USD"
             request.multiplier = contract_record_value["multiplier"]
+            if contract_record_value.get("trading_class"):
+                request.tradingClass = contract_record_value["trading_class"]
             request.includeExpired = True
 
             end_exclusive = datetime.combine(
@@ -502,7 +524,7 @@ if EClient is not None:
                 duration,
                 "5 mins",
                 "TRADES",
-                1,
+                1 if instrument.raw_use_rth else 0,
                 2,
                 False,
                 [],
@@ -525,6 +547,9 @@ if EClient is not None:
                 "finished_at": utc_now(),
                 "completed": completed,
                 "contract": contract_record_value,
+                "research_symbol": instrument.symbol,
+                "price_symbol": instrument.ibkr_symbol,
+                "price_proxy": instrument.uses_price_proxy,
                 "request": {
                     "request_id": request_id,
                     "window_start": chunk.start.isoformat(),
@@ -533,7 +558,7 @@ if EClient is not None:
                     "duration": duration,
                     "bar_size": "5 mins",
                     "what_to_show": "TRADES",
-                    "use_rth": True,
+                    "use_rth": instrument.raw_use_rth,
                     "format_date": "epoch_seconds",
                     "keep_up_to_date": False,
                 },
@@ -582,7 +607,10 @@ def collect_history(
     max_attempts: int,
     retry_backoff_seconds: float,
     output_root: Path,
+    symbols: str | Sequence[str] | None = None,
 ) -> tuple[Path, dict[str, Any]]:
+    requested_symbols = normalize_symbols(symbols)
+    instruments = {symbol: instrument_for(symbol) for symbol in requested_symbols}
     if start_date > end_date:
         raise ValueError("start date must be on or before end date")
     calendar_days = (end_date - start_date).days + 1
@@ -603,12 +631,24 @@ def collect_history(
         "started_at": utc_now(),
         "mode": "read_only_historical_collection",
         "endpoint": {"host": host, "port": port, "client_id": client_id},
-        "requested_symbols": list(SYMBOLS),
+        "requested_symbols": list(requested_symbols),
+        "instruments": {
+            symbol: {
+                "price_symbol": instrument.ibkr_symbol,
+                "exchange": instrument.exchange,
+                "data_multiplier": str(instrument.data_multiplier),
+                "trading_multiplier": str(get_contract(symbol).dollars_per_point),
+                "contract_months": list(instrument.contract_months),
+                "raw_request_use_rth": instrument.raw_use_rth,
+                "price_proxy": instrument.uses_price_proxy,
+            }
+            for symbol, instrument in instruments.items()
+        },
         "date_range": {"start": start_date.isoformat(), "end": end_date.isoformat()},
         "roll_policy": {
             "name": "calendar_days_before_expiration",
             "roll_days": roll_days,
-            "effective_on_roll_date": "next_quarterly_contract",
+            "effective_on_roll_date": "next_eligible_contract",
         },
         "session_policy": {
             "name": policy.name,
@@ -616,7 +656,7 @@ def collect_history(
             "start_inclusive": policy.start.isoformat(timespec="minutes"),
             "end_exclusive": policy.end.isoformat(timespec="minutes"),
             "expected_five_minute_bars": policy.expected_five_minute_bars,
-            "raw_request_use_rth": True,
+            "raw_request_use_rth": "per_instrument",
         },
         "pace_seconds": pace_seconds,
         "retry_policy": {
@@ -633,9 +673,12 @@ def collect_history(
         "errors": [],
         "qualified": False,
         "qualification_reasons": [],
+        "warnings": [],
     }
     app: HistoricalCollectorApp | None = None
-    raw_by_symbol: dict[str, list[dict[str, Any]]] = {symbol: [] for symbol in SYMBOLS}
+    raw_by_symbol: dict[str, list[dict[str, Any]]] = {
+        symbol: [] for symbol in requested_symbols
+    }
 
     try:
         app = HistoricalCollectorApp()
@@ -649,9 +692,10 @@ def collect_history(
 
         request_id = 9300
         discovered: dict[str, list[dict[str, Any]]] = {}
-        for symbol in SYMBOLS:
+        for symbol in requested_symbols:
             request_id += 1
-            payload = app.discover(symbol, request_id, timeout)
+            instrument = instruments[symbol]
+            payload = app.discover(instrument, request_id, timeout)
             discovery_path = run_directory / "raw" / "contract-discovery" / f"{symbol}.json"
             write_json_exclusive(discovery_path, payload)
             manifest["contract_discovery"][symbol] = {
@@ -665,7 +709,8 @@ def collect_history(
                 discovered[symbol], symbol, start_date, end_date, roll_days
             )
 
-        for symbol in SYMBOLS:
+        for symbol in requested_symbols:
+            instrument = instruments[symbol]
             for window in manifest["roll_schedule"][symbol]:
                 contract_value = window["contract"]
                 window_start = date.fromisoformat(window["window_start"])
@@ -675,7 +720,9 @@ def collect_history(
                     failed_request_ids: list[int] = []
                     for attempt in range(1, max_attempts + 1):
                         request_id += 1
-                        payload = app.request_chunk(contract_value, chunk, request_id, timeout)
+                        payload = app.request_chunk(
+                            contract_value, instrument, chunk, request_id, timeout
+                        )
                         filename = (
                             f"{request_id}-{contract_value['local_symbol']}-"
                             f"{chunk.start.isoformat()}_{chunk.end.isoformat()}-"
@@ -690,6 +737,8 @@ def collect_history(
                                 "attempt": attempt,
                                 "succeeded": succeeded,
                                 "symbol": symbol,
+                                "price_symbol": instrument.ibkr_symbol,
+                                "price_proxy": instrument.uses_price_proxy,
                                 "local_symbol": contract_value["local_symbol"],
                                 "window_start": chunk.start.isoformat(),
                                 "window_end": chunk.end.isoformat(),
@@ -718,7 +767,7 @@ def collect_history(
 
         summaries: dict[str, dict[str, Any]] = {}
         session_sets: dict[str, set[str]] = {}
-        for symbol in SYMBOLS:
+        for symbol in requested_symbols:
             bars, summary = derive_continuous_bars(
                 symbol,
                 raw_by_symbol[symbol],
@@ -746,7 +795,7 @@ def collect_history(
         ]
         if fatal_errors:
             reasons.append("one or more non-informational IBKR API errors occurred")
-        for symbol in SYMBOLS:
+        for symbol in requested_symbols:
             summary = summaries[symbol]
             if not summary["complete_sessions"]:
                 reasons.append(f"no complete derived sessions were produced for {symbol}")
@@ -756,8 +805,18 @@ def collect_history(
                 reasons.append(f"conflicting duplicate bars were returned for {symbol}")
             if not summary["timestamps_strictly_increasing"]:
                 reasons.append(f"derived timestamps are not strictly increasing for {symbol}")
-        if session_sets["MES"] != session_sets["MNQ"]:
-            reasons.append("MES and MNQ complete-session dates do not match")
+        common_sessions = (
+            set.intersection(*(session_sets[symbol] for symbol in requested_symbols))
+            if requested_symbols
+            else set()
+        )
+        manifest["common_complete_sessions"] = sorted(common_sessions)
+        if not common_sessions:
+            reasons.append("requested symbols have no common complete session dates")
+        elif any(session_sets[symbol] != common_sessions for symbol in requested_symbols):
+            manifest["warnings"].append(
+                "complete-session dates differ by symbol; portfolio research must use their intersection"
+            )
         manifest["qualified"] = not reasons
         manifest["qualification_reasons"] = reasons
     except Exception as exc:
@@ -785,6 +844,11 @@ def build_parser() -> argparse.ArgumentParser:
     range_group.add_argument("--days", type=int, default=30)
     parser.add_argument("--end-date", type=date.fromisoformat)
     parser.add_argument("--roll-days", type=int, default=8)
+    parser.add_argument(
+        "--symbols",
+        default=",".join(DEFAULT_SYMBOLS),
+        help="comma-separated research symbols",
+    )
     parser.add_argument("--session-policy", choices=sorted(SESSION_POLICIES), default="cash_index")
     parser.add_argument("--pace-seconds", type=float, default=0.5)
     parser.add_argument("--max-attempts", type=int, default=2)
@@ -815,6 +879,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         args.max_attempts,
         args.retry_backoff_seconds,
         args.output_root,
+        args.symbols,
     )
     print(run_directory.resolve())
     print("QUALIFIED" if manifest["qualified"] else "NOT QUALIFIED")

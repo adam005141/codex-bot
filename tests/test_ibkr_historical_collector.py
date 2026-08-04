@@ -70,6 +70,27 @@ class HistoricalCollectorTests(unittest.TestCase):
         ]
         self.assertEqual([item["local_symbol"] for item in eligible_contracts(records, "MES")], ["MESU6"])
 
+    def test_price_proxy_contracts_keep_micro_research_symbol(self) -> None:
+        records = [
+            {
+                **contract("NGU6", "2026-09-25", 10),
+                "symbol": "NG",
+                "multiplier": "10000",
+            },
+            {
+                **contract("MNGU6", "2026-09-25", 11),
+                "symbol": "MNG",
+                "multiplier": "1000",
+            },
+        ]
+        eligible = eligible_contracts(records, "MNG")
+        self.assertEqual([item["local_symbol"] for item in eligible], ["NGU6"])
+        schedule = build_roll_schedule(
+            eligible, "MNG", date(2026, 9, 1), date(2026, 9, 10), roll_days=8
+        )
+        self.assertEqual(schedule[0]["symbol"], "MNG")
+        self.assertEqual(schedule[0]["price_symbol"], "NG")
+
     def test_roll_schedule_switches_eight_days_before_expiration(self) -> None:
         records = [
             contract("MESM6", "2026-06-19", 1),
