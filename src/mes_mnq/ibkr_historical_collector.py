@@ -585,6 +585,26 @@ def _fatal_errors(errors: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [error for error in errors if error.get("code") not in INFORMATIONAL_ERROR_CODES]
 
 
+def acceptable_empty_history(payload: dict[str, Any]) -> bool:
+    """Accept a completed empty week only when IBKR explicitly says it has no trades."""
+
+    if not payload.get("completed") or payload.get("bars"):
+        return False
+    fatal = _fatal_errors(payload.get("errors", []))
+    return bool(fatal) and all(
+        error.get("code") == 162
+        and "hmds query returned no data" in str(error.get("message", "")).lower()
+        for error in fatal
+    )
+
+
+def history_request_succeeded(payload: dict[str, Any]) -> bool:
+    return bool(
+        payload.get("completed")
+        and (not _fatal_errors(payload.get("errors", [])) or acceptable_empty_history(payload))
+    )
+
+
 def retryable_history_failure(payload: dict[str, Any]) -> bool:
     for error in payload.get("errors", []):
         code = error.get("code")
@@ -669,6 +689,7 @@ def collect_history(
         "roll_schedule": {},
         "raw_requests": [],
         "recovered_request_ids": [],
+        "accepted_empty_request_ids": [],
         "derived": {},
         "errors": [],
         "qualified": False,
@@ -730,7 +751,8 @@ def collect_history(
                         )
                         raw_path = run_directory / "raw" / symbol / filename
                         write_json_exclusive(raw_path, payload)
-                        succeeded = payload["completed"] and not _fatal_errors(payload["errors"])
+                        succeeded = history_request_succeeded(payload)
+                        accepted_empty = acceptable_empty_history(payload)
                         manifest["raw_requests"].append(
                             {
                                 "request_id": request_id,
@@ -743,11 +765,14 @@ def collect_history(
                                 "window_start": chunk.start.isoformat(),
                                 "window_end": chunk.end.isoformat(),
                                 "bar_count": len(payload["bars"]),
+                                "accepted_empty_no_data": accepted_empty,
                                 "artifact": str(raw_path.relative_to(run_directory)),
                             }
                         )
                         if succeeded:
                             manifest["recovered_request_ids"].extend(failed_request_ids)
+                            if accepted_empty:
+                                manifest["accepted_empty_request_ids"].append(request_id)
                             raw_by_symbol[symbol].append(payload)
                             break
                         failed_request_ids.append(request_id)
@@ -755,9 +780,7 @@ def collect_history(
                             break
                         if retry_backoff_seconds:
                             time.sleep(retry_backoff_seconds)
-                    if payload is None or not (
-                        payload["completed"] and not _fatal_errors(payload["errors"])
-                    ):
+                    if payload is None or not history_request_succeeded(payload):
                         raise RuntimeError(
                             f"historical request failed for {contract_value['local_symbol']} "
                             f"{chunk.start} through {chunk.end} after {len(failed_request_ids)} attempt(s)"
@@ -788,13 +811,19 @@ def collect_history(
         if app is None or not app.handshake.get("completed"):
             reasons.append("API handshake did not complete")
         recovered_ids = set(manifest["recovered_request_ids"])
+        accepted_empty_ids = set(manifest["accepted_empty_request_ids"])
         fatal_errors = [
             error
             for error in _fatal_errors(app.errors if app else [])
-            if error.get("request_id") not in recovered_ids
+            if error.get("request_id") not in recovered_ids | accepted_empty_ids
         ]
         if fatal_errors:
             reasons.append("one or more non-informational IBKR API errors occurred")
+        if accepted_empty_ids:
+            manifest["warnings"].append(
+                f"accepted {len(accepted_empty_ids)} completed empty historical requests "
+                "where IBKR explicitly reported no trade data"
+            )
         for symbol in requested_symbols:
             summary = summaries[symbol]
             if not summary["complete_sessions"]:

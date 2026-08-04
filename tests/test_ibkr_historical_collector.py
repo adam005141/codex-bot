@@ -7,10 +7,12 @@ import _bootstrap  # noqa: F401
 from mes_mnq.ibkr_historical_collector import (
     HISTORICAL_REQUEST_DURATION,
     SESSION_POLICIES,
+    acceptable_empty_history,
     build_roll_schedule,
     create_run_directory,
     derive_continuous_bars,
     eligible_contracts,
+    history_request_succeeded,
     parse_expiration,
     retryable_history_failure,
     weekly_chunks,
@@ -58,6 +60,44 @@ def raw_payload(local_symbol: str, session: date, count: int = 90) -> dict:
 
 
 class HistoricalCollectorTests(unittest.TestCase):
+    def test_completed_no_data_week_is_accepted_but_entitlement_error_is_not(self) -> None:
+        empty = {
+            "completed": True,
+            "bars": [],
+            "errors": [
+                {
+                    "code": 162,
+                    "message": "Historical Market Data Service error message:HMDS query returned no data: MESZ5@CME Trades",
+                }
+            ],
+        }
+        self.assertTrue(acceptable_empty_history(empty))
+        self.assertTrue(history_request_succeeded(empty))
+        entitlement = {
+            **empty,
+            "errors": empty["errors"]
+            + [{"code": 354, "message": "Not subscribed to requested market data"}],
+        }
+        self.assertFalse(acceptable_empty_history(entitlement))
+        self.assertFalse(history_request_succeeded(entitlement))
+
+    def test_empty_response_requires_completed_request_and_explicit_no_data_error(self) -> None:
+        self.assertFalse(
+            acceptable_empty_history({"completed": False, "bars": [], "errors": []})
+        )
+        self.assertFalse(
+            acceptable_empty_history({"completed": True, "bars": [], "errors": []})
+        )
+        self.assertFalse(
+            acceptable_empty_history(
+                {
+                    "completed": True,
+                    "bars": [{"close": 1}],
+                    "errors": [{"code": 162, "message": "HMDS query returned no data"}],
+                }
+            )
+        )
+
     def test_expiration_parsing_accepts_ibkr_date(self) -> None:
         self.assertEqual(parse_expiration("20260918"), date(2026, 9, 18))
         self.assertEqual(parse_expiration("2026-09-18"), date(2026, 9, 18))
