@@ -8,6 +8,7 @@ MES and MNQ futures. It contains:
 - a read-only Interactive Brokers API inventory for MES, MNQ, ES, and NQ;
 - a read-only Interactive Brokers historical-data smoke test for MES and MNQ;
 - an immutable, contract-aware five-minute historical collector for MES and MNQ;
+- a deterministic, strategy-neutral backtest engine with explicit execution costs;
 - unit tests that run without a broker connection.
 
 It does **not** place, modify, or cancel orders. The IBKR inventory does not request
@@ -115,6 +116,42 @@ sequentially, and applies a configurable pause between them. A timeout or explic
 pacing violation gets at most one retry after a 15-second backoff; every failed and
 successful attempt remains a separate raw artifact. Raw IBKR RTH bars are never
 rewritten; session filtering and stitching happen only in derived artifacts.
+
+## Use the shared backtest engine
+
+The shared engine consumes a collector-derived CSV and validates the data boundary
+again before simulation. The default contract requires one symbol, strictly
+increasing five-minute timestamps, one local futures contract per session, and 78
+contiguous bars beginning at 09:30 ET:
+
+```python
+from mes_mnq.backtest import BacktestConfig, load_derived_bars, run_backtest
+
+bars = load_derived_bars(
+    "artifacts/ibkr-historical/runs/<run-id>/derived/MES-5min-cash_index.csv"
+)
+result = run_backtest(
+    bars,
+    strategy,
+    BacktestConfig(
+        starting_equity="50000",
+        commission_per_contract_per_side="1.25",
+        slippage_points="0.25",
+    ),
+)
+```
+
+Strategies receive only the current and prior bars. A signal created after a bar
+closes can first fill on a later bar, preventing same-bar lookahead. Market and stop
+orders receive adverse configured slippage; limit fills never violate their limit.
+If a stop and target are both reachable inside one OHLC bar, the engine uses the
+stop, because the intrabar path is unknown. Positions flatten at each session end by
+default and always flatten before a local-contract roll and at the end of the data.
+
+The engine provides market, stop, and limit entries, attached stop/target exits,
+next-bar market exits, a trade ledger, a mark-to-market equity curve, and core
+performance metrics. It does not contain grinder or ORB rules. Those strategies are
+separate consumers and must report separate results and validation gates.
 
 ## Rules snapshot
 
