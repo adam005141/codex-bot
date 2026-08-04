@@ -17,6 +17,8 @@ test = ["pytest>=8"]
 
 [project.scripts]
 ibkr-api-inventory = "mes_mnq.ibkr_api_inventory:main"
+ibkr-historical-smoke = "mes_mnq.ibkr_historical_smoke:main"
+ibkr-historical-collect = "mes_mnq.ibkr_historical_collector:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -25,4 +27,3 @@ where = ["src"]
 addopts = "-q"
 pythonpath = ["src"]
 testpaths = ["tests"]
-
