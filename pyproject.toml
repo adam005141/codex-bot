@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mes-mnq-research"
+version = "0.1.0"
+description = "Read-only MES/MNQ futures research and broker-inventory foundation"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Proprietary" }
+dependencies = []
+
+[project.optional-dependencies]
+ibkr = ["ibapi>=9.81.1"]
+test = ["pytest>=8"]
+
+[project.scripts]
+ibkr-api-inventory = "mes_mnq.ibkr_api_inventory:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+addopts = "-q"
+pythonpath = ["src"]
+testpaths = ["tests"]
+

@@ -1,0 +1,43 @@
+{
+  "reviewed_at": "2026-08-03",
+  "advisory": "Rules can change. Confirm against the current Topstep dashboard, agreement, and official help center before relying on this snapshot.",
+  "sources": {
+    "trading_combine": "https://help.topstep.com/en/articles/8284197-trading-combine-parameters",
+    "maximum_loss_limit": "https://help.topstep.com/en/articles/8284204-what-is-the-maximum-loss-limit",
+    "consistency": "https://help.topstep.com/en/articles/8284208-consistency-at-topstep",
+    "express_funded": "https://help.topstep.com/en/articles/8284215-express-funded-account-parameters",
+    "payouts": "https://help.topstep.com/en/articles/8284233-topstep-payout-policy"
+  },
+  "trading_combine": {
+    "50000": {
+      "profit_target": 3000,
+      "maximum_loss_limit": 2000,
+      "max_mini_contracts": 5,
+      "max_micro_contracts": 50
+    },
+    "100000": {
+      "profit_target": 6000,
+      "maximum_loss_limit": 3000,
+      "max_mini_contracts": 10,
+      "max_micro_contracts": 100
+    },
+    "150000": {
+      "profit_target": 9000,
+      "maximum_loss_limit": 4500,
+      "max_mini_contracts": 15,
+      "max_micro_contracts": 150
+    }
+  },
+  "combine_consistency_limit": 0.5,
+  "express_funded": {
+    "standard": {
+      "qualifying_winning_days": 5,
+      "minimum_winning_day_profit": 150
+    },
+    "consistency": {
+      "minimum_trading_days": 3,
+      "consistency_limit": 0.4
+    }
+  }
+}
+
