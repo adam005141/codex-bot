@@ -1,12 +1,15 @@
 import unittest
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
+from unittest.mock import patch
 
 import _bootstrap  # noqa: F401
 from mes_mnq.backtest import Bar
 from mes_mnq.commodity_orb import CommodityOrbConfig, run_commodity_orb
 from mes_mnq.contracts import get_contract
 from mes_mnq.grinder import GrinderConfig, cutler_rsi, plan_grinder_entry, run_grinder, simple_atr
+from mes_mnq.portfolio_research import load_independent_five_minute
 from mes_mnq.validation import evaluate_edge_gate
 
 
@@ -49,6 +52,20 @@ def make_bar(
 
 
 class GrinderTests(unittest.TestCase):
+    def test_portfolio_loader_preserves_each_symbols_full_history(self) -> None:
+        observed = {
+            "MES-5min-cash_index.csv": ("mes-1", "mes-2"),
+            "MGC-5min-cash_index.csv": ("mgc-1",),
+        }
+
+        def fake_load(path):
+            return observed[Path(path).name]
+
+        with patch("mes_mnq.portfolio_research.load_derived_bars", side_effect=fake_load):
+            loaded = load_independent_five_minute("run", ("MES", "MGC"))
+        self.assertEqual(loaded["MES"], ("mes-1", "mes-2"))
+        self.assertEqual(loaded["MGC"], ("mgc-1",))
+
     def test_cutler_rsi_and_atr_are_close_only_and_wilder_free(self) -> None:
         closes = [Decimal(value) for value in ("10", "11", "10", "9")]
         self.assertEqual(cutler_rsi(closes, 2), Decimal("0"))
