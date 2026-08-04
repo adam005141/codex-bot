@@ -233,6 +233,8 @@ class EntryOrder:
     trigger_price: Number | None = None
     stop_loss: Number | None = None
     take_profit: Number | None = None
+    stop_distance: Number | None = None
+    take_profit_distance: Number | None = None
     expires_after_bars: int = 1
     tag: str = ""
 
@@ -249,6 +251,22 @@ class EntryOrder:
         trigger = None if self.trigger_price is None else _decimal(self.trigger_price, "trigger_price")
         stop = None if self.stop_loss is None else _decimal(self.stop_loss, "stop_loss")
         target = None if self.take_profit is None else _decimal(self.take_profit, "take_profit")
+        stop_distance = (
+            None if self.stop_distance is None else _decimal(self.stop_distance, "stop_distance")
+        )
+        target_distance = (
+            None
+            if self.take_profit_distance is None
+            else _decimal(self.take_profit_distance, "take_profit_distance")
+        )
+        if stop is not None and stop_distance is not None:
+            raise ValueError("specify stop_loss or stop_distance, not both")
+        if target is not None and target_distance is not None:
+            raise ValueError("specify take_profit or take_profit_distance, not both")
+        if stop_distance is not None and stop_distance <= 0:
+            raise ValueError("stop_distance must be positive")
+        if target_distance is not None and target_distance <= 0:
+            raise ValueError("take_profit_distance must be positive")
         if order_type is OrderType.MARKET and trigger is not None:
             raise ValueError("market entries cannot specify trigger_price")
         if order_type is not OrderType.MARKET and trigger is None:
@@ -258,6 +276,8 @@ class EntryOrder:
         object.__setattr__(self, "trigger_price", trigger)
         object.__setattr__(self, "stop_loss", stop)
         object.__setattr__(self, "take_profit", target)
+        object.__setattr__(self, "stop_distance", stop_distance)
+        object.__setattr__(self, "take_profit_distance", target_distance)
 
 
 @dataclass(frozen=True)
@@ -374,6 +394,7 @@ class BacktestConfig:
     expected_bars_per_session: int | None = 78
     expected_bar_minutes: int = 5
     flatten_at_session_end: bool = True
+    allow_session_boundary_entries: bool = False
 
     def __post_init__(self) -> None:
         starting = _decimal(self.starting_equity, "starting_equity")
@@ -481,21 +502,43 @@ def _entry_fill(order: EntryOrder, bar: Bar, slippage: Decimal) -> Decimal | Non
     return min(bar.open, trigger) if order.side is Side.LONG else max(bar.open, trigger)
 
 
-def _validate_bracket(order: EntryOrder, fill: Decimal) -> None:
-    if order.side is Side.LONG:
-        if order.stop_loss is not None and order.stop_loss >= fill:
+def _resolved_bracket(order: EntryOrder, fill: Decimal) -> tuple[Decimal | None, Decimal | None]:
+    direction = Decimal(int(order.side))
+    stop = order.stop_loss
+    target = order.take_profit
+    if order.stop_distance is not None:
+        stop = fill - direction * order.stop_distance
+    if order.take_profit_distance is not None:
+        target = fill + direction * order.take_profit_distance
+    return stop, target
+
+
+def _validate_bracket(
+    side: Side,
+    fill: Decimal,
+    stop_loss: Decimal | None,
+    take_profit: Decimal | None,
+) -> None:
+    if side is Side.LONG:
+        if stop_loss is not None and stop_loss >= fill:
             raise ValueError("long stop_loss must be below the actual entry fill")
-        if order.take_profit is not None and order.take_profit <= fill:
+        if take_profit is not None and take_profit <= fill:
             raise ValueError("long take_profit must be above the actual entry fill")
     else:
-        if order.stop_loss is not None and order.stop_loss <= fill:
+        if stop_loss is not None and stop_loss <= fill:
             raise ValueError("short stop_loss must be above the actual entry fill")
-        if order.take_profit is not None and order.take_profit >= fill:
+        if take_profit is not None and take_profit >= fill:
             raise ValueError("short take_profit must be below the actual entry fill")
 
 
 def _validate_order_ticks(order: EntryOrder, contract: FuturesContract) -> None:
-    for name in ("trigger_price", "stop_loss", "take_profit"):
+    for name in (
+        "trigger_price",
+        "stop_loss",
+        "take_profit",
+        "stop_distance",
+        "take_profit_distance",
+    ):
         value = getattr(order, name)
         if value is not None and value % contract.tick_size != 0:
             raise ValueError(f"{name} must align to the {contract.tick_size} tick")
@@ -673,8 +716,9 @@ def run_backtest(
         if position is None and pending_entry is not None:
             fill = _entry_fill(pending_entry.order, bar, settings.slippage_points)
             if fill is not None:
-                _validate_bracket(pending_entry.order, fill)
                 order = pending_entry.order
+                stop_loss, take_profit = _resolved_bracket(order, fill)
+                _validate_bracket(order.side, fill, stop_loss, take_profit)
                 position = _Position(
                     side=order.side,
                     contracts=order.contracts,
@@ -682,8 +726,8 @@ def run_backtest(
                     entry_price=fill,
                     entry_index=index,
                     local_symbol=bar.local_symbol,
-                    stop_loss=order.stop_loss,
-                    take_profit=order.take_profit,
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
                     entry_commission=settings.commission_per_contract_per_side * order.contracts,
                     tag=order.tag,
                 )
@@ -725,7 +769,11 @@ def run_backtest(
             can_submit_for_next_bar=(
                 not is_data_end
                 and not is_contract_end
-                and (not is_session_end or not settings.flatten_at_session_end)
+                and (
+                    not is_session_end
+                    or not settings.flatten_at_session_end
+                    or settings.allow_session_boundary_entries
+                )
             ),
         )
         signal = callback(context)
@@ -738,9 +786,28 @@ def run_backtest(
             pending_entry = None
             canceled_entries += 1
         elif isinstance(signal, EntryOrder):
-            if position is not None or pending_entry is not None or pending_exit is not None:
+            position_will_flatten = (
+                position is not None
+                and is_session_end
+                and settings.flatten_at_session_end
+                and settings.allow_session_boundary_entries
+                and not is_contract_end
+            )
+            if (
+                (position is not None and not position_will_flatten)
+                or pending_entry is not None
+                or pending_exit is not None
+            ):
                 raise ValueError("strategy cannot enter while another position or order is active")
-            if is_data_end or is_contract_end or (settings.flatten_at_session_end and is_session_end):
+            if (
+                is_data_end
+                or is_contract_end
+                or (
+                    settings.flatten_at_session_end
+                    and is_session_end
+                    and not settings.allow_session_boundary_entries
+                )
+            ):
                 raise ValueError("entry signal has no eligible later bar on which to activate")
             _validate_order_ticks(signal, contract)
             pending_entry = _PendingEntry(signal, signal.expires_after_bars)
@@ -777,7 +844,11 @@ def run_backtest(
             position = None
             pending_exit = None
 
-        if is_contract_end or (settings.flatten_at_session_end and is_session_end):
+        if is_contract_end or (
+            settings.flatten_at_session_end
+            and is_session_end
+            and not settings.allow_session_boundary_entries
+        ):
             if pending_entry is not None:
                 canceled_entries += 1
             pending_entry = None

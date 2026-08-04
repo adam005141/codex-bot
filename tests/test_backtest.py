@@ -196,6 +196,29 @@ class EngineTests(unittest.TestCase):
         self.assertEqual(trade.entry_price, Decimal("100.25"))
         self.assertEqual(trade.exit_price, Decimal("98.75"))
 
+    def test_relative_bracket_is_resolved_from_actual_fill(self) -> None:
+        bars = (
+            make_bar(0),
+            make_bar(5, open_price="102", high="103", low="100", close="101"),
+            make_bar(10),
+            make_bar(15),
+        )
+
+        def strategy(context):
+            if len(context.bars) == 1:
+                return EntryOrder(Side.LONG, stop_distance="1.25")
+            return None
+
+        result = run_backtest(bars, strategy, config())
+        trade = result.trades[0]
+        self.assertEqual(trade.entry_price, Decimal("102.25"))
+        self.assertEqual(trade.exit_price, Decimal("100.75"))
+        self.assertEqual(trade.exit_reason, "stop_loss")
+
+    def test_absolute_and_relative_brackets_are_mutually_exclusive(self) -> None:
+        with self.assertRaisesRegex(ValueError, "not both"):
+            EntryOrder(Side.LONG, stop_loss="99", stop_distance="1")
+
     def test_short_stop_entry_is_gap_aware_and_target_can_fill_same_bar(self) -> None:
         bars = (
             make_bar(0),
@@ -260,6 +283,43 @@ class EngineTests(unittest.TestCase):
         result = run_backtest(bars, strategy, config(bars_per_session=2))
         self.assertEqual(result.trades[0].exit_reason, "session_end")
         self.assertEqual(result.trades[0].exit_time, bars[1].time_et)
+
+    def test_daily_close_signal_can_enter_next_session_when_enabled(self) -> None:
+        sessions = (date(2026, 8, 3), date(2026, 8, 4), date(2026, 8, 5))
+        bars = tuple(make_bar(0, session=session) for session in sessions)
+
+        def strategy(context):
+            if len(context.bars) in (1, 2):
+                return EntryOrder(Side.LONG, stop_distance="2")
+            return None
+
+        settings = BacktestConfig(
+            commission_per_contract_per_side="1.25",
+            slippage_points="0.25",
+            expected_bars_per_session=1,
+            expected_bar_minutes=390,
+            flatten_at_session_end=True,
+            allow_session_boundary_entries=True,
+        )
+        result = run_backtest(bars, strategy, settings)
+        self.assertEqual(len(result.trades), 2)
+        self.assertEqual(result.trades[0].entry_time, bars[1].time_et)
+        self.assertEqual(result.trades[0].exit_reason, "session_end")
+        self.assertEqual(result.trades[1].entry_time, bars[2].time_et)
+
+    def test_boundary_entry_never_crosses_a_contract_roll(self) -> None:
+        bars = (
+            make_bar(0, local_symbol="MESM6"),
+            make_bar(0, session=date(2026, 8, 4), local_symbol="MESU6"),
+        )
+        settings = BacktestConfig(
+            expected_bars_per_session=1,
+            expected_bar_minutes=390,
+            allow_session_boundary_entries=True,
+        )
+
+        with self.assertRaisesRegex(ValueError, "no eligible later bar"):
+            run_backtest(bars, lambda context: EntryOrder(Side.LONG), settings)
 
     def test_contract_roll_forces_flat_even_when_overnight_is_allowed(self) -> None:
         next_session = date(2026, 8, 4)

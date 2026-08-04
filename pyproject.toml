@@ -19,6 +19,7 @@ test = ["pytest>=8"]
 ibkr-api-inventory = "mes_mnq.ibkr_api_inventory:main"
 ibkr-historical-smoke = "mes_mnq.ibkr_historical_smoke:main"
 ibkr-historical-collect = "mes_mnq.ibkr_historical_collector:main"
+portfolio-research = "mes_mnq.portfolio_research:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

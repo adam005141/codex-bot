@@ -1,14 +1,16 @@
-# MES/MNQ research foundation
+# Futures portfolio research foundation
 
-This repository provides a deliberately small, read-only foundation for researching
-MES and MNQ futures. It contains:
+This repository provides a deliberately small, read-only foundation for futures
+research. It contains:
 
 - immutable futures contract specifications and risk-sizing helpers;
 - a dated Topstep rules snapshot plus pure evaluation functions;
 - a read-only Interactive Brokers API inventory for MES, MNQ, ES, and NQ;
 - a read-only Interactive Brokers historical-data smoke test for MES and MNQ;
-- an immutable, contract-aware five-minute historical collector for MES and MNQ;
+- an immutable, contract-aware five-minute historical collector for the grinder and
+  commodity-ORB universes;
 - a deterministic, strategy-neutral backtest engine with explicit execution costs;
+- separate daily RSI-2 grinder and long-only commodity ORB research modules;
 - unit tests that run without a broker connection.
 
 It does **not** place, modify, or cancel orders. The IBKR inventory does not request
@@ -75,7 +77,7 @@ local symbols after the front contract rolls:
 
 ## Collect contract-aware historical data
 
-The collector discovers current and recently expired quarterly MES/MNQ contracts,
+The collector discovers current and recently expired contracts,
 uses fixed one-week requests for five-minute bars, and writes every IBKR
 response once beneath a unique run directory. The default derived dataset uses the
 cash-index session from 09:30 inclusive through 16:00 exclusive in
@@ -83,6 +85,18 @@ cash-index session from 09:30 inclusive through 16:00 exclusive in
 
 ```powershell
 .\scripts\ibkr-historical-collect.ps1 `
+    -Days 30 `
+    -Port 4002 `
+    -Python py
+```
+
+Select a research universe explicitly. Micro natural gas, silver, and copper use
+the full-size `NG`, `SI`, and `HG` contracts as price proxies while retaining micro
+contract economics in the backtest:
+
+```powershell
+.\scripts\ibkr-historical-collect.ps1 `
+    -Symbols 'MES,MNQ,M2K,MYM,MGC,MCL,MNG,SIL,MHG' `
     -Days 30 `
     -Port 4002 `
     -Python py
@@ -152,6 +166,34 @@ The engine provides market, stop, and limit entries, attached stop/target exits,
 next-bar market exits, a trade ledger, a mark-to-market equity curve, and core
 performance metrics. It does not contain grinder or ORB rules. Those strategies are
 separate consumers and must report separate results and validation gates.
+
+## Run the separate strategy portfolios
+
+The grinder and ORB are different jobs and are never blended into one scorecard:
+
+- grinder: `MES,MNQ,M2K,MYM,MGC`, daily RSI-2 mean reversion, next-session-open
+  entry, one-session hold, and a budget-capped ATR stop;
+- commodity ORB: `MCL,MNG,SIL,MHG,MGC`, 30-minute bars, a 60-minute opening range,
+  long-only breakout, structural stop, and ride to cash close.
+
+After a collector run containing the appropriate symbols:
+
+```powershell
+.\scripts\portfolio-research.ps1 `
+    -RunDirectory '.\artifacts\ibkr-historical\runs\<run-id>' `
+    -Jobs 'grinder,orb' `
+    -Python py
+```
+
+The command creates `derived\portfolio-research.json` without changing any raw
+broker response. The ORB report applies a pre-declared edge gate: at least 100
+trades across three symbols, full and second-half profit factor at least 1.20,
+non-negative yearly totals, and profit factor at least 1.10 after dropping the 20
+best trades. It deliberately cannot pass until the trailing-drawdown blow-rate gate
+is also supplied. Monte Carlo and account sizing remain blocked until all gates pass.
+
+The grinder needs at least 200 complete common sessions for its SMA warm-up. A
+shorter exact-futures run is a pipeline check, not a profitability revalidation.
 
 ## Rules snapshot
 
