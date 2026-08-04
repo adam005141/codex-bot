@@ -8,10 +8,16 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Sequence
 
+from .backtest import load_derived_bars
 from .commodity_orb import run_commodity_orb
-from .derivations import aggregate_daily_bars, aggregate_intraday_bars, load_portfolio_five_minute
+from .derivations import (
+    aggregate_daily_bars,
+    aggregate_intraday_bars,
+    common_session_dates,
+    load_portfolio_five_minute,
+)
 from .grinder import run_grinder
 from .instruments import COMMODITY_ORB_SYMBOLS, GRINDER_SYMBOLS
 from .validation import evaluate_edge_gate
@@ -37,28 +43,56 @@ def _result_summary(result) -> dict[str, Any]:
     }
 
 
+def load_independent_five_minute(
+    run_directory: Path | str,
+    symbols: Sequence[str],
+    *,
+    session_policy: str = "cash_index",
+):
+    """Load each leg in full; indicator warm-up must precede portfolio alignment."""
+
+    root = Path(run_directory)
+    return {
+        symbol: load_derived_bars(
+            root / "derived" / f"{symbol}-5min-{session_policy}.csv"
+        )
+        for symbol in symbols
+    }
+
+
 def run_grinder_portfolio(run_directory: Path | str) -> dict[str, Any]:
-    five_minute = load_portfolio_five_minute(run_directory, GRINDER_SYMBOLS)
+    five_minute = load_independent_five_minute(run_directory, GRINDER_SYMBOLS)
+    common_sessions = common_session_dates(five_minute)
+    if not common_sessions:
+        raise ValueError("grinder symbols have no common sessions")
     daily = {symbol: aggregate_daily_bars(bars) for symbol, bars in five_minute.items()}
     results = {symbol: run_grinder(bars) for symbol, bars in daily.items()}
-    trades = tuple(trade for result in results.values() for trade in result.trades)
-    sessions = sorted({bar.session_date for bars in daily.values() for bar in bars})
+    common_set = set(common_sessions)
+    trades = tuple(
+        trade
+        for result in results.values()
+        for trade in result.trades
+        if trade.exit_time.date() in common_set
+    )
     gate = evaluate_edge_gate(
         trades,
-        oos_start=sessions[len(sessions) // 2],
+        oos_start=common_sessions[len(common_sessions) // 2],
         blow_rate_pass=None,
     )
-    session_count = len(next(iter(daily.values())))
+    sessions_by_symbol = {symbol: len(bars) for symbol, bars in daily.items()}
+    warmup_ready = all(count >= 200 for count in sessions_by_symbol.values())
     return {
         "job": "daily-rsi2-grinder",
         "symbols": list(GRINDER_SYMBOLS),
-        "session_count": session_count,
-        "warmup_ready": session_count >= 200,
-        "status": "REVALIDATION_PENDING" if session_count < 200 else "RESEARCH_ONLY",
+        "session_count": len(common_sessions),
+        "sessions_by_symbol": sessions_by_symbol,
+        "warmup_ready": warmup_ready,
+        "status": "REVALIDATION_PENDING" if not warmup_ready else "RESEARCH_ONLY",
         "per_symbol": {symbol: _result_summary(result) for symbol, result in results.items()},
         "edge_gate": _json_value(asdict(gate) | {"passed": gate.passed}),
         "notes": [
             "This exact-futures cash-session run is separate from the older long-history validation.",
+            "Each symbol uses its full history for indicator warm-up; the edge gate uses trades on common sessions.",
             "No account sizing or Monte Carlo conclusion is authorized by this report.",
         ],
     }
@@ -136,6 +170,7 @@ if __name__ == "__main__":
 
 
 __all__ = [
+    "load_independent_five_minute",
     "run_commodity_orb_portfolio",
     "run_grinder_portfolio",
     "run_portfolios",
